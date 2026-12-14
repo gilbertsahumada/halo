@@ -3,7 +3,10 @@
 import logging
 from typing import Any
 
-from datasets import Dataset, DatasetDict
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+from datasets import Dataset, DatasetDict, LargeList, List, Value
 
 from halo.data.conversation import TEXT_PART_TYPES
 from halo.runtime.ranks import is_local_main_process
@@ -96,6 +99,25 @@ def is_valid_example(row: dict[str, Any], filter_field: str = "input_ids") -> bo
         return False
     mask = row.get("attention_mask")
     return mask is None or any(mask)
+
+
+def is_token_column(feature: Any) -> bool:
+    """A ``List``/``LargeList`` of integers: the column type :func:`valid_token_rows` reads in Arrow."""
+    inner = getattr(feature, "feature", None)
+    return isinstance(feature, List | LargeList) and isinstance(inner, Value) and pa.types.is_integer(inner.pa_type)
+
+
+def valid_token_rows(input_ids: pa.ChunkedArray, attention_mask: pa.ChunkedArray | None = None) -> np.ndarray:
+    """:func:`is_valid_example` over a batch of integer-list columns, read in Arrow without building a Python list per
+    row: ``input_ids`` neither null nor empty, and ``attention_mask``, where given and not null, holding a nonzero
+    value."""
+    keep = pc.fill_null(pc.list_value_length(input_ids), 0).to_numpy(zero_copy_only=False) > 0
+    if attention_mask is not None:
+        mask = attention_mask.combine_chunks()
+        values = pc.fill_null(pc.not_equal(pc.list_flatten(mask), 0), False).to_numpy(zero_copy_only=False)
+        parents = pc.list_parent_indices(mask).to_numpy(zero_copy_only=False)
+        keep &= mask.is_null().to_numpy(zero_copy_only=False) | (np.bincount(parents[values], minlength=len(mask)) > 0)
+    return keep
 
 
 def dataset_total_size(dataset: Dataset | DatasetDict) -> int:
