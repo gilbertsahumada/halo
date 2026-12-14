@@ -7,10 +7,15 @@ import logging
 import os
 import shutil
 import sys
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+import pyarrow.parquet as pq
 from accelerate import PartialState
-from datasets import Dataset, DatasetDict
+from datasets import Dataset, DatasetDict, Features, Split
+from datasets.arrow_writer import ArrowWriter
+from datasets.info import DatasetInfo
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
@@ -24,7 +29,14 @@ from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
-from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
+from halo.data.sources.paths import (
+    EVAL_SPLIT_NAMES,
+    METADATA_FILE,
+    data_file_builder,
+    parse_dataset_destination,
+    parse_dataset_source,
+    parse_s3_uri,
+)
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
@@ -107,11 +119,32 @@ def load_vlm_processor(config: PreprocessingConfig):
     return processor
 
 
+def load_local_parquet(path: str) -> Dataset:
+    """A local parquet file as its ``train`` split, read by pyarrow's multi-threaded reader into one Arrow file of the
+    datasets cache that the split memory-maps: the rows, columns and features the ``parquet`` builder gives, without
+    its one-batch-at-a-time conversion."""
+    table = pq.read_table(path)
+    features = Features.from_arrow_schema(table.schema)
+    cache_file = os.path.join(ensure_cache_dir(), f"parquet-{uuid.uuid4().hex}.arrow")
+    writer = ArrowWriter(features=features, path=cache_file)
+    try:
+        writer.write_table(table)
+        writer.finalize()
+    finally:
+        writer.close()
+    return Dataset.from_file(cache_file, info=DatasetInfo(features=features), split=Split.TRAIN)
+
+
 def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_dataset_from_source(args.input)
+    source_type, _bucket, key = parse_dataset_source(args.input)
+    if source_type == "local" and data_file_builder(key) == "parquet" and os.path.isfile(key):
+        logger.info(f"Loading dataset from local file: {key}")
+        dataset = load_local_parquet(key)
+    else:
+        dataset = load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
         if args.test_size:
@@ -344,8 +377,11 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        # The input reads in pyarrow's threads, which release the GIL, while the tokenizer loads.
+        with ThreadPoolExecutor(max_workers=1) as reader:
+            loading = reader.submit(load_input_dataset, args)
+            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            dataset = loading.result()
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)
