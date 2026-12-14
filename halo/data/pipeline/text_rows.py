@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
 from halo.data.chat_render import (
@@ -20,9 +21,12 @@ from halo.data.conversation import (
     reject_image_content,
     resolve_json_value,
 )
+from halo.data.pipeline.native_bpe import native_batch_encoder_factory
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.data.token_alignment import ALIGNED_ROW_COLUMNS, tokenize_aligned_training_conversation
 from halo.models.introspection.context_window import is_bounded_length
+
+_INT32 = np.iinfo(np.int32)
 
 _TEXT_RENDER_KNOBS = (
     "conversation_field",
@@ -198,31 +202,95 @@ def build_chat_row_processor(
     return process_row
 
 
-def build_text_row_processor(
+def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
-    text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
-    rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
-    keeps it, ``bfd`` drops it)."""
+) -> Callable[[list[Any]], pa.Table]:
+    """Batched map over a raw-text (pretraining) column: per document its ids and a trailing EOS, so packing keeps
+    boundaries, and the typed rejection row for an empty or missing text. ``truncate=False`` when packing leaves the
+    overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it). Returns an Arrow table typed as a per-row map
+    of Python lists would be, so no row's ids pass through Python lists into the cache file."""
     eos_id = tokenizer.eos_token_id
+    add_eos = append_eos and eos_id is not None
+    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+    cap = (max_length - 1 if add_eos else max_length) if truncate else None
+    rejection = build_rejection_row()
+    build_encoder = native_batch_encoder_factory(tokenizer)
+    # Built in the process that encodes, so a map worker's memo starts empty and is never pickled.
+    encoder = None
 
-    def process_row(row: dict[str, Any]) -> dict[str, Any]:
-        text = row.get(text_field)
-        if not isinstance(text, str) or not text:
-            return build_rejection_row()
-        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        add_eos = append_eos and eos_id is not None
-        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-        if truncate:
-            cap = max_length - 1 if add_eos else max_length
-            if len(ids) > cap:
-                ids = ids[:cap]
-        if add_eos:
-            ids = ids + [eos_id]
-        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+    def process_batch(texts: list[Any]) -> pa.Table:
+        nonlocal encoder
+        if build_encoder is None:
+            return _rows_table(*_tokenizer_rows(tokenizer, texts), texts, cap, eos_id if add_eos else None, rejection)
+        if encoder is None:
+            encoder = build_encoder()
+        return _rows_table(
+            *encoder([text for text in texts if _encodable(text)]), texts, cap, eos_id if add_eos else None, rejection
+        )
 
-    return process_row
+    return process_batch
+
+
+def _encodable(text: Any) -> bool:
+    return isinstance(text, str) and bool(text)
+
+
+def _tokenizer_rows(tokenizer: PreTrainedTokenizer, texts: list[Any]) -> tuple[np.ndarray, np.ndarray]:
+    """The tokenizer's own ids of each encodable text, end to end, and the row offsets."""
+    rows = [
+        tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts if _encodable(text)
+    ]
+    offsets = np.zeros(len(rows) + 1, dtype=np.int64)
+    np.cumsum([len(row) for row in rows], out=offsets[1:])
+    return np.fromiter((id_ for row in rows for id_ in row), dtype=np.int64, count=int(offsets[-1])), offsets
+
+
+def _rows_table(
+    ids: np.ndarray,
+    offsets: np.ndarray,
+    texts: list[Any],
+    cap: int | None,
+    eos_id: int | None,
+    rejection: dict[str, list[int]],
+) -> pa.Table:
+    """The batch's rows from the encodable texts' ids: each cut to ``cap`` and closed by ``eos_id``, with the typed
+    rejection row in place of each empty or missing text, typed as a per-row map of Python lists would be."""
+    lengths = np.diff(offsets)
+    if cap is not None and (lengths > cap).any():
+        kept = np.minimum(lengths, cap)
+        starts = np.repeat(offsets[:-1], kept)
+        ids = ids[starts + np.arange(len(starts)) - np.repeat(np.cumsum(kept) - kept, kept)]
+        lengths = kept
+    ends = np.cumsum(lengths)
+    values = ids.astype(np.int64)
+    if eos_id is not None:
+        values = np.insert(values, ends, eos_id)
+        lengths = lengths + 1
+        ends = np.cumsum(lengths)
+    mask = np.ones(len(values), dtype=np.int8)
+    rejected = [index for index, text in enumerate(texts) if not _encodable(text)]
+    if rejected:
+        # Before the k-th rejected row come the encodable rows ahead of it, rejected index minus k of them.
+        before = np.asarray(rejected) - np.arange(len(rejected))
+        at = np.concatenate([[0], ends])[before]
+        width = len(rejection["input_ids"])
+        values = np.insert(values, np.repeat(at, width), np.tile(rejection["input_ids"], len(rejected)))
+        mask = np.insert(mask, np.repeat(at, width), np.tile(rejection["attention_mask"], len(rejected)))
+        row_lengths = np.full(len(texts), width, dtype=np.int64)
+        row_lengths[[index for index, text in enumerate(texts) if _encodable(text)]] = lengths
+        lengths = row_lengths
+    row_offsets = np.zeros(len(lengths) + 1, dtype=np.int32)
+    np.cumsum(lengths, out=row_offsets[1:])
+    # A per-row map stores ids as int32 whenever they fit, and the attention mask as int8.
+    if not len(values) or (values.min() >= _INT32.min and values.max() <= _INT32.max):
+        values = values.astype(np.int32)
+    offsets_array = pa.array(row_offsets, type=pa.int32())
+    return pa.table(
+        {
+            "input_ids": pa.ListArray.from_arrays(offsets_array, pa.array(values)),
+            "attention_mask": pa.ListArray.from_arrays(offsets_array, pa.array(mask)),
+        }
+    )
