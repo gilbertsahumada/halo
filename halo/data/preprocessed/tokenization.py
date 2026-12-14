@@ -2,6 +2,8 @@
 
 import functools
 import logging
+import os
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -22,9 +24,20 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
-from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
-from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
+from halo.data.pipeline.coordinated_map import (
+    coordinated_filter,
+    coordinated_map,
+    ensure_cache_dir,
+    resolve_map_num_proc,
+)
+from halo.data.pipeline.rejected_rows import is_token_column, is_valid_example, report_rejected_rows, valid_token_rows
+from halo.data.pipeline.text_bake import (
+    content_rows,
+    forked_text_column,
+    forked_tokenize,
+    forked_tokenize_and_pack,
+)
+from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_batch_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -43,6 +56,7 @@ from halo.model_loading.tokenizer_setup import (
     reject_unrendered_reasoning_effort,
     resolve_tokenizer,
 )
+from halo.runtime.ranks import launcher_global_world_size
 
 logger = logging.getLogger(__name__)
 
@@ -115,12 +129,30 @@ def _drop_rejected_rows(
 ) -> Dataset:
     """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
     original_len = len(tokenized)
-    tokenized = coordinated_filter(
-        tokenized,
-        is_valid_example,
-        desc=f"filtering {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-    )
+    columns = [name for name in ("input_ids", "attention_mask") if name in tokenized.column_names]
+    if "input_ids" in columns and all(is_token_column(tokenized.features[name]) for name in columns):
+        # The same predicate read in Arrow: decoding every id and mask value into Python cost more than the tokenizing.
+        source_format = tokenized.format
+        tokenized = coordinated_filter(
+            tokenized.with_format("arrow"),
+            valid_token_rows,
+            desc=f"filtering {split_name}",
+            num_proc=resolve_map_num_proc(config.num_proc),
+            batched=True,
+            input_columns=columns,
+        ).with_format(
+            source_format["type"],
+            columns=source_format["columns"],
+            output_all_columns=source_format["output_all_columns"],
+            **source_format["format_kwargs"],
+        )
+    else:
+        tokenized = coordinated_filter(
+            tokenized,
+            is_valid_example,
+            desc=f"filtering {split_name}",
+            num_proc=resolve_map_num_proc(config.num_proc),
+        )
     filtered_len = len(tokenized)
 
     if original_len > 0 and filtered_len == 0:
@@ -153,25 +185,27 @@ def _reject_fully_masked_labels(tokenized: Dataset, split_name: str) -> None:
         )
 
 
-def _row_processor(
+def _tokenizing_map(
     config: PreprocessingConfig, tokenizer: PreTrainedTokenizer, eos_token_ids: frozenset[int] | None
-) -> Callable:
-    """A packed raw-text artifact leaves the overflow to the strategy."""
+) -> tuple[Callable, dict[str, Any]]:
+    """The tokenizing map function and its map kwargs. Raw text maps in batches of its text column; a packed raw-text
+    artifact leaves the overflow to the strategy."""
     if config.mode == "text":
-        return build_text_row_processor(
+        process_batch = build_text_batch_processor(
             tokenizer=tokenizer,
             max_length=config.max_length,
-            text_field=config.text_field,
             append_eos=config.append_eos,
             truncate=not config.pack_sequences,
         )
-    return build_chat_row_processor(
+        return process_batch, {"batched": True, "input_columns": [config.text_field]}
+    process_row = build_chat_row_processor(
         tokenizer=tokenizer,
         max_length=config.max_length,
         add_generation_prompt=False,
         eos_token_ids=eos_token_ids,
         **text_render_kwargs(config),
     )
+    return process_row, {}
 
 
 def _bake_labels(
@@ -215,6 +249,68 @@ def _bake_labels(
     )
 
 
+def _forked_text_column(dataset: Dataset, config: PreprocessingConfig):
+    """The text column a raw-text bake encodes in forked workers (:mod:`~halo.data.pipeline.text_bake`), or None for
+    the coordinated map: a rendered or label-baking bake, one worker, or a launch of several ranks, which share the
+    coordinated map's cache files."""
+    if config.mode != "text" or config.train_on_completions_only or launcher_global_world_size() > 1:
+        return None
+    if resolve_map_num_proc(config.num_proc) <= 1:
+        return None
+    return forked_text_column(dataset, config.text_field)
+
+
+def _raw_text_batch_map(tokenizer: PreTrainedTokenizer, config: PreprocessingConfig) -> Callable:
+    return build_text_batch_processor(
+        tokenizer=tokenizer,
+        max_length=config.max_length,
+        append_eos=config.append_eos,
+        truncate=not config.pack_sequences,
+    )
+
+
+def _report_text_rows(original_len: int, kept_len: int, config: PreprocessingConfig, split_name: str) -> None:
+    """The tokenize stage's report and refusal of a split that lost every row, as :func:`_drop_rejected_rows`."""
+    if original_len > 0 and kept_len == 0:
+        raise ValueError(
+            f"Every example in the '{split_name}' split was dropped during tokenization "
+            f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / text_field), "
+            f"not max_length={config.max_length}. Inspect one raw example against the config."
+        )
+    report_rejected_rows(
+        original_len, kept_len, f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
+    )
+
+
+def tokenize_and_pack_text(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    config: PreprocessingConfig,
+    split_name: str,
+    out_dir: str | None,
+) -> Dataset | None:
+    """A packed raw-text split tokenized and packed in one pass of forked workers into ``out_dir`` (a fresh directory
+    under the dataset cache when None), the rows :func:`tokenize_dataset` then ``coordinated_pack`` give; None where
+    that pass cannot run: no EOS appended, so a text may encode to no row and move the pack's batches."""
+    column = _forked_text_column(dataset, config)
+    tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+    if column is None or not (config.append_eos and tokenizer.eos_token_id is not None):
+        return None
+    reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
+    logger.info(f"Tokenizing and packing {split_name} split ({len(dataset)} examples)...")
+    _report_text_rows(len(dataset), len(content_rows(column)), config, split_name)
+    out_dir = out_dir or os.path.join(ensure_cache_dir(), f"text-bake-{uuid.uuid4().hex}")
+    packed = forked_tokenize_and_pack(
+        column,
+        _raw_text_batch_map(tokenizer, config),
+        seq_length=config.max_length,
+        strategy=config.packing_strategy,
+        out_dir=out_dir,
+        num_proc=resolve_map_num_proc(config.num_proc),
+    )
+    return packed
+
+
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -232,13 +328,23 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    column = _forked_text_column(dataset, config)
+    if column is not None:
+        out_dir = os.path.join(ensure_cache_dir(), f"text-tokenize-{uuid.uuid4().hex}")
+        tokenized = forked_tokenize(
+            column, _raw_text_batch_map(tokenizer, config), out_dir, resolve_map_num_proc(config.num_proc)
+        )
+        _report_text_rows(len(dataset), len(tokenized), config, split_name)
+        return tokenized
+    map_fn, map_kwargs = _tokenizing_map(config, tokenizer, eos_token_ids)
     tokenized = coordinated_map(
         dataset,
-        _row_processor(config, tokenizer, eos_token_ids),
+        map_fn,
         desc=f"tokenizing {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
         remove_columns=list(dataset.column_names),
+        **map_kwargs,
     )
     tokenized = _drop_rejected_rows(
         tokenized,
